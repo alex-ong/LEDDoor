@@ -6,8 +6,9 @@ import logging
 
 from PIL import Image
 from pystray import Icon, Menu, MenuItem
-from webcam_monitor.status import check_status
+from webcam_monitor.status2 import open_status_monitor
 from led_door.commands import CommandMap, LightCommand, ColorCommand
+
 
 logging.basicConfig(
     filename="logging.log",
@@ -32,7 +33,11 @@ def run_led_command(command):
 
 def run_subprocess(command):
     cwd = get_led_library_cwd()
-    subprocess.run(command.split(), cwd=cwd)
+    subprocess.run(
+        command.split(),
+        cwd=cwd,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
 
 WORK_MEETING_APPS = ["teams", "skype", "webex", "zoom", "chrome"]
 def is_in_work_meeting(items):
@@ -40,7 +45,7 @@ def is_in_work_meeting(items):
 
 
 def handle_new_status(status, last_command, is_force_disabled):
-    webcam, mic = status
+    webcam, mic = ([app.removesuffix(".exe") for app in apps] for apps in status)
     command = LightCommand.OFF
     if is_force_disabled:
         pass
@@ -67,8 +72,12 @@ def handle_new_status(status, last_command, is_force_disabled):
 
     return command
 
-
 def main(icon):
+    with open_status_monitor() as check_status:
+        run_status_loop(icon, check_status)
+
+
+def run_status_loop(icon, check_status):
     run_led_command(LightCommand.ON)
     last_sent_ts = time.time()
     last_command = None
@@ -86,7 +95,7 @@ def main(icon):
                 new_status, last_command, is_force_off_checked()
             )
             last_status = new_status
-            last_force_off = is_force_off_checked
+            last_force_off = is_force_off_checked()
             last_sent_ts = time.time()
         time.sleep(0.016)
 
@@ -145,4 +154,7 @@ def create_icon():
 if __name__ == "__main__":
     icon = create_icon()
     icon._led_stop = False
-    icon.run(main)
+    try:
+        icon.run(main)
+    except KeyboardInterrupt:
+        close_app(icon, None)
