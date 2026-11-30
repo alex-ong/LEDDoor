@@ -48,6 +48,12 @@ def is_in_work_meeting(items):
     return any(item in WORK_MEETING_APPS for item in items)
 
 
+def format_command(command):
+    if isinstance(command, LightCommand):
+        return command.name.title()
+    return f"{command[0].name.title()} ({command[1]})"
+
+
 def handle_new_status(status, last_command, is_force_disabled):
     webcam, mic = ([app.removesuffix(".exe") for app in apps] for apps in status)
     command = LightCommand.OFF
@@ -71,7 +77,6 @@ def handle_new_status(status, last_command, is_force_disabled):
             command = ColorCommand("Blue")
 
     if command != last_command:
-        logging.info(f"{status}")
         run_led_command(command)
 
     return command
@@ -91,16 +96,21 @@ def run_status_loop(icon, check_status):
     icon.visible = True
     while not icon._led_stop:
         new_status = check_status()
+        force_off = is_force_off_checked()
         if (
             new_status != last_status
             or time.time() - last_sent_ts > 60
-            or last_force_off != is_force_off_checked()
+            or last_force_off != force_off
         ):
-            last_command = handle_new_status(
-                new_status, last_command, is_force_off_checked()
+            last_command = handle_new_status(new_status, last_command, force_off)
+            logging.info(
+                "Status: %s, command: %s, force_off: %s",
+                new_status,
+                format_command(last_command),
+                force_off,
             )
             last_status = new_status
-            last_force_off = is_force_off_checked()
+            last_force_off = force_off
             last_sent_ts = time.time()
         time.sleep(0.016)
 
