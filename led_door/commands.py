@@ -20,12 +20,13 @@ class LightCommand(Enum):
 
 
 LIGHT_IP = "10.0.1.50"  # doesn't support hostname
-BASE_CMD = f"pipenv run python -m flux_led.fluxled {LIGHT_IP}"
-ON_CMD = f"{BASE_CMD} -1"
-OFF_CMD = f"{BASE_CMD} -c 0,0,0"
-COLOR_CMD = f"{BASE_CMD} -c"
-FIRE_CMD = f"{BASE_CMD} -r {RAW_COMMANDS['fire']}"
-WATER_CMD = f"{BASE_CMD} -r {RAW_COMMANDS['water']}"
+BASE_ARGS = f"-m flux_led.fluxled {LIGHT_IP}"
+
+ON_CMD = f"{BASE_ARGS} -1"
+OFF_CMD = f"{BASE_ARGS} -c 0,0,0"
+COLOR_CMD = f"{BASE_ARGS} -c"
+FIRE_CMD = f"{BASE_ARGS} -r {RAW_COMMANDS['fire']}"
+WATER_CMD = f"{BASE_ARGS} -r {RAW_COMMANDS['water']}"
 
 CommandMap = {
     LightCommand.ON: ON_CMD,

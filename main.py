@@ -1,14 +1,15 @@
-from enum import Enum
-import time
-import subprocess
-import os
 import logging
+import os
+import subprocess
+import sys
+import time
+from enum import Enum
 
 from PIL import Image
 from pystray import Icon, Menu, MenuItem
-from webcam_monitor.status2 import open_status_monitor
-from led_door.commands import CommandMap, LightCommand, ColorCommand
 
+from led_door.commands import ColorCommand, CommandMap, LightCommand
+from webcam_monitor.status2 import open_status_monitor
 
 logging.basicConfig(
     filename="logging.log",
@@ -34,12 +35,15 @@ def run_led_command(command):
 def run_subprocess(command):
     cwd = get_led_library_cwd()
     subprocess.run(
-        command.split(),
+        [sys.executable, *command.split()],
         cwd=cwd,
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
     )
 
+
 WORK_MEETING_APPS = ["teams", "skype", "webex", "zoom", "chrome"]
+
+
 def is_in_work_meeting(items):
     return any(item in WORK_MEETING_APPS for item in items)
 
@@ -71,6 +75,7 @@ def handle_new_status(status, last_command, is_force_disabled):
         run_led_command(command)
 
     return command
+
 
 def main(icon):
     with open_status_monitor() as check_status:
