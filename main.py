@@ -1,44 +1,31 @@
+import asyncio
 import logging
 import os
-import subprocess
-import sys
-import time
+import threading
 from enum import Enum
+from typing import Protocol
 
 from PIL import Image
 from pystray import Icon, Menu, MenuItem
 
-from led_door.commands import ColorCommand, CommandMap, LightCommand
-from webcam_monitor.status2 import open_status_monitor
+from led_door.commands import ColorCommand, LightCommand
+from led_door.led_controller import LED_CONTROLLER, run_led_command
+from webcam_monitor.v3_async_event_status import Status, open_status_monitor
 
 logging.basicConfig(
     filename="logging.log",
     filemode="w",
-    format="%(asctime)s %(levelname)-8s %(message)s",
+    format="%(asctime)s.%(msecs)03d %(levelname)-8s %(message)s",
     level=logging.INFO,
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
 
-def get_led_library_cwd():
-    return os.path.abspath("flux_led")
+class TrayIcon(Protocol):
+    visible: bool
+    icon: object
 
-
-def run_led_command(command):
-    if isinstance(command, LightCommand):
-        string_cmd = CommandMap[command]
-    else:
-        string_cmd = CommandMap[command[0]] + " " + command[1]
-    run_subprocess(string_cmd)
-
-
-def run_subprocess(command):
-    cwd = get_led_library_cwd()
-    subprocess.run(
-        [sys.executable, *command.split()],
-        cwd=cwd,
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-    )
+    def stop(self) -> None: ...
 
 
 WORK_MEETING_APPS = ["teams", "skype", "webex", "zoom", "chrome"]
@@ -49,6 +36,8 @@ def is_in_work_meeting(items):
 
 
 def format_command(command):
+    if command is None:
+        return "Not sent"
     if isinstance(command, LightCommand):
         return command.name.title()
     return f"{command[0].name.title()} ({command[1]})"
@@ -60,12 +49,10 @@ def handle_new_status(status, last_command, is_force_disabled):
     if is_force_disabled:
         pass
     elif len(webcam) > 0:
-        # Always run fire or water if webcam is on
         all_items = webcam + mic
-        if is_in_work_meeting(all_items):
-            command = LightCommand.FIRE
-        else:
-            command = LightCommand.WATER
+        command = (
+            LightCommand.FIRE if is_in_work_meeting(all_items) else LightCommand.WATER
+        )
     elif len(mic) > 0:
         if is_in_work_meeting(mic):
             command = LightCommand.FIRE
@@ -77,42 +64,11 @@ def handle_new_status(status, last_command, is_force_disabled):
             command = ColorCommand("Blue")
 
     if command != last_command:
-        run_led_command(command)
+        succeeded = run_led_command(command)
+        if not succeeded:
+            return last_command
 
     return command
-
-
-def main(icon):
-    with open_status_monitor() as check_status:
-        run_status_loop(icon, check_status)
-
-
-def run_status_loop(icon, check_status):
-    run_led_command(LightCommand.ON)
-    last_sent_ts = time.time()
-    last_command = None
-    last_status = None
-    last_force_off = is_force_off_checked()
-    icon.visible = True
-    while not icon._led_stop:
-        new_status = check_status()
-        force_off = is_force_off_checked()
-        if (
-            new_status != last_status
-            or time.time() - last_sent_ts > 60
-            or last_force_off != force_off
-        ):
-            last_command = handle_new_status(new_status, last_command, force_off)
-            logging.info(
-                "Status: %s, command: %s, force_off: %s",
-                new_status,
-                format_command(last_command),
-                force_off,
-            )
-            last_status = new_status
-            last_force_off = force_off
-            last_sent_ts = time.time()
-        time.sleep(0.016)
 
 
 class ImageEnum(Enum):
@@ -121,55 +77,160 @@ class ImageEnum(Enum):
 
 
 def create_image(image_enum: ImageEnum = ImageEnum.RGBDoor) -> Image:
-    image = Image.open(image_enum.value)
-    return image
-
-
-def close_app(icon, _):
-    icon._led_stop = True
-    icon.stop()
-
-
-FORCE_OFF = False
-
-
-def toggle_force_off(icon, _):
-    global FORCE_OFF
-    FORCE_OFF = not FORCE_OFF
-    if FORCE_OFF:
-        icon.icon = create_image(ImageEnum.Black)
-    else:
-        icon.icon = create_image(ImageEnum.RGBDoor)
-
-
-def is_force_off_checked(_=None):
-    global FORCE_OFF
-    return FORCE_OFF
+    return Image.open(image_enum.value)
 
 
 def open_logfile(*_):
-    log_path = os.path.abspath("logging.log")
-    os.startfile(log_path)
+    os.startfile(os.path.abspath("logging.log"))
 
 
-def create_icon():
-    icon = Icon(
+class AppSignals:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._status: Status = ([], [])
+        self._force_disabled = False
+        self._stopping = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._changed: asyncio.Event | None = None
+        self._notification_pending = False
+        self._last_signal_source = "startup"
+
+    def attach(self, loop: asyncio.AbstractEventLoop, changed: asyncio.Event) -> None:
+        with self._lock:
+            self._loop = loop
+            self._changed = changed
+
+    def snapshot(self) -> tuple[Status, bool, bool, str]:
+        with self._lock:
+            self._notification_pending = False
+            return (
+                (list(self._status[0]), list(self._status[1])),
+                self._force_disabled,
+                self._stopping,
+                self._last_signal_source,
+            )
+
+    @property
+    def force_disabled(self) -> bool:
+        with self._lock:
+            return self._force_disabled
+
+    def update_status(self, status: Status) -> None:
+        with self._lock:
+            self._status = (list(status[0]), list(status[1]))
+        self._signal_change("device-status")
+
+    def toggle_force_disabled(self, icon: TrayIcon) -> None:
+        with self._lock:
+            self._force_disabled = not self._force_disabled
+            disabled = self._force_disabled
+        logging.info(
+            "Force Disable button pressed: disabled=%s",
+            disabled,
+        )
+        icon.icon = create_image(ImageEnum.Black if disabled else ImageEnum.RGBDoor)
+        self._signal_change("force-disable")
+
+    def request_shutdown(self) -> None:
+        with self._lock:
+            self._stopping = True
+        self._signal_change("shutdown")
+
+    def _signal_change(self, source: str) -> None:
+        with self._lock:
+            self._last_signal_source = source
+            loop = self._loop
+            changed = self._changed
+            should_notify = (
+                loop is not None
+                and changed is not None
+                and not self._notification_pending
+            )
+            if should_notify:
+                self._notification_pending = True
+        if should_notify:
+            logging.debug("State signal queued: source=%s", source)
+            try:
+                assert loop is not None and changed is not None
+                loop.call_soon_threadsafe(changed.set)
+            except RuntimeError:
+                with self._lock:
+                    self._notification_pending = False
+                logging.exception("Event loop closed before state notification")
+        else:
+            logging.debug("State signal coalesced: source=%s", source)
+
+
+def create_icon(signals: AppSignals) -> TrayIcon:
+    return Icon(
         "LEDDoor",
         create_image(),
         menu=Menu(
-            MenuItem("Force Disable", toggle_force_off, checked=is_force_off_checked),
+            MenuItem(
+                "Force Disable",
+                lambda icon, _: signals.toggle_force_disabled(icon),
+                checked=lambda _: signals.force_disabled,
+            ),
             MenuItem("Open Log", open_logfile),
-            MenuItem("Close", close_app),
+            MenuItem(
+                "Close",
+                lambda icon, _: close_app(icon, signals),
+            ),
         ),
     )
 
-    return icon
+
+def close_app(icon: TrayIcon, signals: AppSignals) -> None:
+    signals.request_shutdown()
+
+
+async def run_event_loop(icon: TrayIcon, signals: AppSignals) -> None:
+    loop = asyncio.get_running_loop()
+    changed = asyncio.Event()
+    signals.attach(loop, changed)
+    last_command = None
+
+    try:
+        async with open_status_monitor(signals.update_status):
+            icon.visible = True
+            changed.set()
+            while True:
+                await changed.wait()
+                changed.clear()
+                status, force_disabled, stopping, source = signals.snapshot()
+                logging.info("State signal handled: source=%s", source)
+                if stopping:
+                    break
+                last_command = await asyncio.to_thread(
+                    handle_new_status,
+                    status,
+                    last_command,
+                    force_disabled,
+                )
+                logging.info(
+                    "Status: %s, command: %s, force_off: %s",
+                    status,
+                    format_command(last_command),
+                    force_disabled,
+                )
+    finally:
+        try:
+            await asyncio.to_thread(run_led_command, LightCommand.OFF)
+        finally:
+            await asyncio.to_thread(LED_CONTROLLER.close)
+
+
+def main(icon: TrayIcon, signals: AppSignals) -> None:
+    try:
+        asyncio.run(run_event_loop(icon, signals))
+    finally:
+        icon.stop()
 
 
 if __name__ == "__main__":
-    icon = create_icon()
-    icon._led_stop = False
+    signals = AppSignals()
+    icon = create_icon(signals)
     try:
-        icon.run(main)
+        icon.run(lambda running_icon: main(running_icon, signals))
     except KeyboardInterrupt:
-        close_app(icon, None)
+        close_app(icon, signals)
