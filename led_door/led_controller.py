@@ -12,13 +12,20 @@ class LedController:
 
     def send(self, command) -> None:
         with self._lock:
-            try:
-                if self._bulb is None:
-                    self._bulb = WifiLedBulb(LIGHT_IP, timeout=0.5)
-                self._apply(self._bulb, command)
-            except Exception:
-                self._discard_bulb()
-                raise
+            for attempt in range(2):  # try twice due to windows sleep
+                try:
+                    if self._bulb is None:
+                        self._bulb = WifiLedBulb(LIGHT_IP, timeout=0.5)
+                    self._apply(self._bulb, command)
+                    return
+                except Exception:
+                    self._discard_bulb()
+                    if attempt == 1:
+                        raise
+                    logging.debug(
+                        "LED command failed; reconnecting once before retry",
+                        exc_info=True,
+                    )
 
     def _discard_bulb(self) -> None:
         """
@@ -48,6 +55,7 @@ class LedController:
         light_command, color = command
         if light_command is not LightCommand.COLOR:
             raise ValueError(f"Unsupported color command: {light_command}")
+
         values = [int(value.strip()) for value in color.split(",")]
         if len(values) == 3:
             bulb.setRgb(*values)
@@ -71,7 +79,7 @@ def run_led_command(command) -> bool:
         LED_CONTROLLER.send(command)
     except OSError:
         logging.warning(
-            "LED command failed after bulb retries; "
+            "LED command failed after reconnect retry; "
             "will retry on next status change: %s",
             command,
             exc_info=True,
