@@ -14,13 +14,21 @@ class LedController:
         with self._lock:
             try:
                 if self._bulb is None:
-                    self._bulb = WifiLedBulb(LIGHT_IP)
+                    self._bulb = WifiLedBulb(LIGHT_IP, timeout=0.5)
                 self._apply(self._bulb, command)
             except Exception:
-                if self._bulb is not None:
-                    self._bulb.close()
-                self._bulb = None
+                self._discard_bulb()
                 raise
+
+    def _discard_bulb(self) -> None:
+        """
+        Discard the current bulb and close its connection if it exists.
+        Safety: do re-assignment first in case closing the bulb raises an exception.
+        """
+        bulb = self._bulb
+        self._bulb = None
+        if bulb is not None:
+            bulb.close()
 
     @staticmethod
     def _apply(bulb: WifiLedBulb, command) -> None:
@@ -52,9 +60,7 @@ class LedController:
 
     def close(self) -> None:
         with self._lock:
-            bulb, self._bulb = self._bulb, None
-            if bulb is not None:
-                bulb.close()
+            self._discard_bulb()
 
 
 LED_CONTROLLER = LedController()
@@ -65,7 +71,8 @@ def run_led_command(command) -> bool:
         LED_CONTROLLER.send(command)
     except OSError:
         logging.warning(
-            "LED command failed; will retry on next state change: %s",
+            "LED command failed after bulb retries; "
+            "will retry on next status change: %s",
             command,
             exc_info=True,
         )
