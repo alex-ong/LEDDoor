@@ -61,7 +61,7 @@ def handle_new_status(status, last_command, is_force_disabled):
         elif "riotclientservices" in mic:
             command = ColorCommand("255, 37, 255")
         else:
-            command = ColorCommand("Blue")
+            command = ColorCommand("0,0,255")
 
     if command != last_command:
         succeeded = run_led_command(command)
