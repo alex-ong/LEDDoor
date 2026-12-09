@@ -1,22 +1,38 @@
 import logging
 import threading
+import time
 
 from flux_led.flux_led.device import WifiLedBulb
+from flux_led.flux_led.utils import utils
 from led_door.commands import LIGHT_IP, RAW_COMMANDS, LightCommand
 
 
 class LedController:
-    def __init__(self):
+    def __init__(self, max_bulb_age_seconds: float | None = 25 * 60):
+        if max_bulb_age_seconds is not None and max_bulb_age_seconds < 0:
+            raise ValueError("max_bulb_age_seconds must be non-negative or None")
         self._lock = threading.Lock()
         self._bulb: WifiLedBulb | None = None
+        self._bulb_created_at: float | None = None
+        self._max_bulb_age_seconds = max_bulb_age_seconds
+        self._last_polled_state: bytes | None = None
+
+    @property
+    def last_polled_state(self) -> bytes | None:
+        with self._lock:
+            return self._last_polled_state
 
     def send(self, command) -> None:
         with self._lock:
             for attempt in range(2):  # try twice due to windows sleep
                 try:
+                    if self._is_bulb_expired():
+                        self._discard_bulb()
                     if self._bulb is None:
                         self._bulb = WifiLedBulb(LIGHT_IP, timeout=0.5)
+                        self._bulb_created_at = time.monotonic()
                     self._apply(self._bulb, command)
+                    self._poll_state(self._bulb)
                     return
                 except Exception:
                     self._discard_bulb()
@@ -27,6 +43,34 @@ class LedController:
                         exc_info=True,
                     )
 
+    def _is_bulb_expired(self) -> bool:
+        return (
+            self._bulb is not None
+            and self._bulb_created_at is not None
+            and self._max_bulb_age_seconds is not None
+            and time.monotonic() - self._bulb_created_at >= self._max_bulb_age_seconds
+        )
+
+    def _poll_state(self, bulb: WifiLedBulb) -> None:
+        self._last_polled_state = None
+        try:
+            response = bulb.query_state(reuse_connection=True)
+        except Exception:
+            logging.exception("LED state poll failed")
+            raise
+
+        self._last_polled_state = bytes(response)
+        if response:
+            logging.info(
+                "LED state poll received %d bytes: %s",
+                len(response),
+                utils.raw_state_to_dec(response),
+            )
+            return
+
+        logging.warning("LED state poll received no response")
+        raise OSError("LED state poll received no response")
+
     def _discard_bulb(self) -> None:
         """
         Discard the current bulb and close its connection if it exists.
@@ -34,6 +78,7 @@ class LedController:
         """
         bulb = self._bulb
         self._bulb = None
+        self._bulb_created_at = None
         if bulb is not None:
             bulb.close()
 

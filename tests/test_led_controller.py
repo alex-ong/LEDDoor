@@ -17,6 +17,7 @@ class TestLedController(unittest.TestCase):
     @patch.object(LedController, "_apply")
     def test_reuses_bulb_between_commands(self, apply, bulb_factory):
         bulb = Mock()
+        bulb.query_state.return_value = b"\x81"
         bulb_factory.return_value = bulb
         controller = LedController()
 
@@ -29,11 +30,95 @@ class TestLedController(unittest.TestCase):
             [(bulb, "first"), (bulb, "second")],
         )
 
+    @patch(
+        "led_door.led_controller.time.monotonic",
+        side_effect=[0, 25 * 60, 25 * 60],
+    )
+    @patch("led_door.led_controller.WifiLedBulb")
+    @patch.object(LedController, "_apply")
+    def test_replaces_bulb_after_maximum_age(self, apply, bulb_factory, monotonic):
+        first_bulb = Mock()
+        second_bulb = Mock()
+        first_bulb.query_state.return_value = b"\x81"
+        second_bulb.query_state.return_value = b"\x81"
+        bulb_factory.side_effect = [first_bulb, second_bulb]
+        controller = LedController()
+
+        controller.send("first")
+        controller.send("second")
+
+        self.assertEqual(bulb_factory.call_count, 2)
+        first_bulb.close.assert_called_once_with()
+        self.assertEqual(
+            [call.args for call in apply.call_args_list],
+            [(first_bulb, "first"), (second_bulb, "second")],
+        )
+        self.assertIs(controller._bulb, second_bulb)
+
+    @patch("led_door.led_controller.WifiLedBulb")
+    @patch.object(LedController, "_apply")
+    def test_zero_maximum_age_uses_a_new_bulb_for_each_command(
+        self, apply, bulb_factory
+    ):
+        first_bulb = Mock()
+        second_bulb = Mock()
+        first_bulb.query_state.return_value = b"\x81"
+        second_bulb.query_state.return_value = b"\x81"
+        bulb_factory.side_effect = [first_bulb, second_bulb]
+        controller = LedController(max_bulb_age_seconds=0)
+
+        controller.send("first")
+        controller.send("second")
+
+        self.assertEqual(bulb_factory.call_count, 2)
+        first_bulb.close.assert_called_once_with()
+        self.assertEqual(
+            [call.args for call in apply.call_args_list],
+            [(first_bulb, "first"), (second_bulb, "second")],
+        )
+
+    @patch("led_door.led_controller.WifiLedBulb")
+    @patch.object(LedController, "_apply")
+    def test_polls_after_command_and_stores_response(self, apply, bulb_factory):
+        response = b"\x81"
+        bulb = Mock()
+        bulb.query_state.return_value = response
+        bulb_factory.return_value = bulb
+        controller = LedController()
+
+        with self.assertLogs(level="INFO") as logs:
+            controller.send("command")
+
+        bulb.query_state.assert_called_once_with(reuse_connection=True)
+        self.assertEqual(controller.last_polled_state, response)
+        self.assertTrue(
+            any("LED state poll received 1 bytes" in log for log in logs.output)
+        )
+
+    @patch("led_door.led_controller.WifiLedBulb")
+    @patch.object(LedController, "_apply")
+    def test_retries_with_new_bulb_when_poll_has_no_response(self, apply, bulb_factory):
+        first_bulb = Mock()
+        second_bulb = Mock()
+        first_bulb.query_state.return_value = b""
+        second_bulb.query_state.return_value = b"\x81"
+        bulb_factory.side_effect = [first_bulb, second_bulb]
+        controller = LedController()
+
+        with self.assertLogs(level="WARNING") as logs:
+            controller.send("command")
+
+        self.assertEqual(bulb_factory.call_count, 2)
+        first_bulb.close.assert_called_once_with()
+        self.assertEqual(controller.last_polled_state, b"\x81")
+        self.assertTrue(any("poll received no response" in log for log in logs.output))
+
     @patch("led_door.led_controller.WifiLedBulb")
     @patch.object(LedController, "_apply", side_effect=OSError("stale connection"))
     def test_reconnects_with_new_bulb_after_socket_error(self, apply, bulb_factory):
         stale_bulb = Mock()
         reconnected_bulb = Mock()
+        reconnected_bulb.query_state.return_value = b"\x81"
         bulb_factory.side_effect = [stale_bulb, reconnected_bulb]
         apply.side_effect = [OSError("stale connection"), None]
         controller = LedController()
@@ -87,6 +172,7 @@ class TestLedController(unittest.TestCase):
     def test_retries_non_socket_exceptions_once(self, apply, bulb_factory):
         first_bulb = Mock()
         second_bulb = Mock()
+        second_bulb.query_state.return_value = b"\x81"
         bulb_factory.side_effect = [first_bulb, second_bulb]
         controller = LedController()
 
